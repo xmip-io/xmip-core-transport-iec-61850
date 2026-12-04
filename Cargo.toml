@@ -3,7 +3,7 @@ name = "xmip-core-transport-iec-61850"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-iec-61850"
+repository = "https://github.com/xmip-io/xmip-core-transport-iec-61850"
 description = "IEC 61850 transport: MMS over ISO transport on TCP — initiate, a write and a read of a domain variable as an octet string, conclude — and GOOSE, the publisher's frame on raw Ethernet with a Stream as its data set. A xmip-core-transport technology."
 publish.workspace = true
 
