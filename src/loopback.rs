@@ -27,9 +27,8 @@ impl Accepting for Iec61850Transport {
             .with_variable(domain, item, Vec::new());
         session.serve()?;
         let bytes = session
-            .variable(domain, item)
-            .ok_or_else(|| protocol_error("the variable went missing"))?
-            .to_vec();
+            .take_variable(domain, item)
+            .ok_or_else(|| protocol_error("the variable went missing"))?;
         Ok(Taken::new(
             format!("iec61850://{}/{domain}/{item}", session.peer()),
             bytes,

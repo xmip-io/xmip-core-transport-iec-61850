@@ -6,6 +6,7 @@
 //! from a variable and a write into one, refuses what is not there with
 //! the data access error a server would use, and ends at conclude.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::time::Duration;
@@ -36,7 +37,9 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Session {
     connection: Connection,
-    variables: HashMap<(String, String), Vec<u8>>,
+    /// The bytes held, by domain and then item, so a name a request lends
+    /// finds them.
+    variables: HashMap<String, HashMap<String, Vec<u8>>>,
 }
 
 impl Session {
@@ -63,16 +66,21 @@ impl Session {
         bytes: impl Into<Vec<u8>>,
     ) -> Self {
         self.variables
-            .insert((domain.into(), item.into()), bytes.into());
+            .entry(domain.into())
+            .or_default()
+            .insert(item.into(), bytes.into());
         self
     }
 
     /// The bytes held as `domain/item`, as they are now.
     #[must_use]
     pub fn variable(&self, domain: &str, item: &str) -> Option<&[u8]> {
-        self.variables
-            .get(&(domain.to_string(), item.to_string()))
-            .map(Vec::as_slice)
+        self.variables.get(domain)?.get(item).map(Vec::as_slice)
+    }
+
+    /// The bytes held as `domain/item`, taken out of the session.
+    pub(crate) fn take_variable(&mut self, domain: &str, item: &str) -> Option<Vec<u8>> {
+        self.variables.get_mut(domain)?.remove(item)
     }
 
     /// Where the client's requests come from, as the carrier writes it.
@@ -106,8 +114,8 @@ impl Session {
             return Ok(None);
         };
         let (answer, event) = match Pdu::decode(&bytes)? {
-            Pdu::Initiate => (Pdu::InitiateOk, Some(Event::Initiated)),
-            Pdu::Conclude => (Pdu::ConcludeOk, None),
+            Pdu::Initiate => (Pdu::InitiateOk.encode(), Some(Event::Initiated)),
+            Pdu::Conclude => (Pdu::ConcludeOk.encode(), None),
             Pdu::Read {
                 invoke,
                 domain,
@@ -125,45 +133,51 @@ impl Session {
                 )));
             }
         };
-        self.connection.send_data(&answer.encode())?;
+        self.connection.send_data(&answer)?;
         Ok(event)
     }
 
-    fn read(&self, invoke: u32, domain: String, item: String) -> (Pdu, Option<Event>) {
-        let key = (domain, item);
-        let answer = match self.variables.get(&key) {
-            Some(data) => Pdu::ReadOk {
-                invoke,
-                data: data.clone(),
-            },
+    /// Serve a read from a variable held, or refuse it: the answer's bytes,
+    /// and what was asked.
+    fn read(
+        &self,
+        invoke: u32,
+        domain: Cow<'_, str>,
+        item: Cow<'_, str>,
+    ) -> (Vec<u8>, Option<Event>) {
+        let held = self.variable(&domain, &item);
+        let answer = match held {
+            Some(data) => Pdu::ReadOk { invoke, data },
             None => Pdu::ReadFailed {
                 invoke,
                 error: OBJECT_NON_EXISTENT,
             },
         };
-        let served = matches!(answer, Pdu::ReadOk { .. });
-        let (domain, item) = key;
-        (
-            answer,
-            Some(Event::Read {
-                domain,
-                item,
-                served,
-            }),
-        )
+        let event = Event::Read {
+            domain: domain.into_owned(),
+            item: item.into_owned(),
+            served: held.is_some(),
+        };
+        (answer.encode(), Some(event))
     }
 
+    /// Write into a variable held, or refuse it: the answer's bytes, and
+    /// what was asked.
     fn write(
         &mut self,
         invoke: u32,
-        domain: String,
-        item: String,
-        data: Vec<u8>,
-    ) -> (Pdu, Option<Event>) {
-        let key = (domain, item);
-        let answer = match self.variables.get_mut(&key) {
+        domain: Cow<'_, str>,
+        item: Cow<'_, str>,
+        data: &[u8],
+    ) -> (Vec<u8>, Option<Event>) {
+        let held = self
+            .variables
+            .get_mut(&*domain)
+            .and_then(|items| items.get_mut(&*item));
+        let served = held.is_some();
+        let answer = match held {
             Some(held) => {
-                *held = data;
+                data.clone_into(held);
                 Pdu::WriteOk { invoke }
             }
             None => Pdu::WriteFailed {
@@ -171,21 +185,19 @@ impl Session {
                 error: OBJECT_NON_EXISTENT,
             },
         };
-        let served = matches!(answer, Pdu::WriteOk { .. });
-        let (domain, item) = key;
-        (
-            answer,
-            Some(Event::Written {
-                domain,
-                item,
-                served,
-            }),
-        )
+        let event = Event::Written {
+            domain: domain.into_owned(),
+            item: item.into_owned(),
+            served,
+        };
+        (answer.encode(), Some(event))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::Client;
 
@@ -201,7 +213,7 @@ mod tests {
             assert_eq!(client.read("XMIP", "Stream").expect("back"), long);
             let missing = client.read("XMIP", "Nothing").expect_err("no");
             assert!(missing.message.contains("10"), "{missing}");
-            assert!(client.write("XMIP", "Nothing", b"x").is_err());
+            assert_matches!(client.write("XMIP", "Nothing", b"x"), Err(_));
             client.conclude().expect("conclude");
         });
         let mut session = Session::accept(&listener, Some(Duration::from_secs(2)))
