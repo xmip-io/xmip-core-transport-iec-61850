@@ -77,6 +77,7 @@ const SERVER_TSAP: [u8; 2] = [0x00, 0x01];
 
 /// One association with a server.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Client {
     connection: Connection,
     invoke: u32,
@@ -202,7 +203,7 @@ fn refused(domain: &str, item: &str, error: i64) -> transport::TransportError {
 }
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Iec61850Transport {
     bind: String,
     domain: String,
@@ -229,7 +230,7 @@ impl Iec61850Transport {
 
     /// Speak about `domain/item` instead.
     #[must_use]
-    pub fn about(mut self, domain: &str, item: &str) -> Self {
+    pub fn about(mut self, domain: impl Into<String>, item: impl Into<String>) -> Self {
         self.domain = domain.into();
         self.item = item.into();
         self
@@ -356,6 +357,7 @@ impl Configured for Iec61850Transport {
 mod tests {
     use super::*;
     use transport::loopback::Loopback;
+    use transport::payload::edge_payloads;
 
     #[test]
     fn iec_61850_declares_its_settings_and_reads_through_them() {
@@ -379,7 +381,6 @@ mod tests {
             refused.message
         );
     }
-    use transport::payload::edge_payloads;
 
     #[test]
     fn a_loopback_round_writes_a_variable_on_an_association() {

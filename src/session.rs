@@ -32,6 +32,8 @@ pub enum Event {
     },
 }
 
+/// One client's association, served from the variables it holds.
+#[derive(Debug)]
 pub struct Session {
     connection: Connection,
     variables: HashMap<(String, String), Vec<u8>>,
@@ -54,9 +56,14 @@ impl Session {
 
     /// Hold `bytes` as `domain/item`.
     #[must_use]
-    pub fn with_variable(mut self, domain: &str, item: &str, bytes: impl Into<Vec<u8>>) -> Self {
+    pub fn with_variable(
+        mut self,
+        domain: impl Into<String>,
+        item: impl Into<String>,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Self {
         self.variables
-            .insert((domain.to_string(), item.to_string()), bytes.into());
+            .insert((domain.into(), item.into()), bytes.into());
         self
     }
 
@@ -123,7 +130,8 @@ impl Session {
     }
 
     fn read(&self, invoke: u32, domain: String, item: String) -> (Pdu, Option<Event>) {
-        let answer = match self.variables.get(&(domain.clone(), item.clone())) {
+        let key = (domain, item);
+        let answer = match self.variables.get(&key) {
             Some(data) => Pdu::ReadOk {
                 invoke,
                 data: data.clone(),
@@ -134,6 +142,7 @@ impl Session {
             },
         };
         let served = matches!(answer, Pdu::ReadOk { .. });
+        let (domain, item) = key;
         (
             answer,
             Some(Event::Read {
@@ -151,7 +160,7 @@ impl Session {
         item: String,
         data: Vec<u8>,
     ) -> (Pdu, Option<Event>) {
-        let key = (domain.clone(), item.clone());
+        let key = (domain, item);
         let answer = match self.variables.get_mut(&key) {
             Some(held) => {
                 *held = data;
@@ -163,6 +172,7 @@ impl Session {
             },
         };
         let served = matches!(answer, Pdu::WriteOk { .. });
+        let (domain, item) = key;
         (
             answer,
             Some(Event::Written {

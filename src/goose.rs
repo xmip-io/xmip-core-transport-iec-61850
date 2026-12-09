@@ -43,14 +43,18 @@ pub struct Goose {
 impl Goose {
     /// The frame's payload: application identifier, length, reserved words,
     /// the PDU.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// A message over the 65 535 bytes its length field counts, its header
+    /// included, or of more entries than an `INTEGER` counts.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let all_data: Vec<u8> = self
             .data
             .iter()
             .flat_map(|entry| asn1::tlv(OCTET_STRING_DATA, entry))
             .collect();
-        let entries = i64::try_from(self.data.len()).unwrap_or(i64::MAX);
+        let entries = i64::try_from(self.data.len())
+            .map_err(|_| protocol_error("a data set of more entries than an INTEGER counts"))?;
         let fields = [
             asn1::tlv(context(0, false), self.gocb_ref.as_bytes()),
             asn1::tlv(
@@ -70,16 +74,15 @@ impl Goose {
         ]
         .concat();
         let pdu = asn1::tlv(GOOSE_PDU, &fields);
+        let length = u16::try_from(8 + pdu.len()).map_err(|_| {
+            protocol_error("a GOOSE message over the 65535 bytes its length counts")
+        })?;
         let mut out = Vec::with_capacity(8 + pdu.len());
         out.extend_from_slice(&self.app_id.to_be_bytes());
-        out.extend_from_slice(
-            &u16::try_from(8 + pdu.len())
-                .unwrap_or(u16::MAX)
-                .to_be_bytes(),
-        );
+        out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(&[0, 0, 0, 0]);
         out.extend_from_slice(&pdu);
-        out
+        Ok(out)
     }
 
     /// The message `payload` carries.
@@ -124,7 +127,7 @@ impl Goose {
             }
             data.push(entry.to_vec());
         }
-        if number(10)? != u32::try_from(data.len()).unwrap_or(u32::MAX) {
+        if u32::try_from(data.len()).ok() != Some(number(10)?) {
             return Err(protocol_error("numDatSetEntries that is not the entries"));
         }
         Ok(Self {
@@ -148,7 +151,7 @@ impl Goose {
     /// # Errors
     /// A message over what one frame carries.
     pub fn frame(&self, source: Mac) -> Result<Frame> {
-        Frame::new(MULTICAST, source, ETHERTYPE, &self.encode())
+        Frame::new(MULTICAST, source, ETHERTYPE, &self.encode()?)
     }
 
     /// The message a frame carries, or `None` where the frame is not GOOSE.
@@ -212,24 +215,28 @@ mod tests {
     #[test]
     fn what_is_not_goose_is_refused() {
         assert!(Goose::decode(&[0, 1, 0]).is_err(), "short");
-        let mut wire = sample().encode();
+        let mut wire = sample().encode().expect("encode");
         wire[3] ^= 1;
         assert!(Goose::decode(&wire).is_err(), "length");
-        let mut wire = sample().encode();
+        let mut wire = sample().encode().expect("encode");
         wire[8] = 0x30;
         assert!(Goose::decode(&wire).is_err(), "not a goosePDU");
         let mut no_count = sample();
         no_count.data.clear();
-        let mut wire = no_count.encode();
+        let mut wire = no_count.encode().expect("encode");
         let at = wire.len() - 4;
         wire[at] = 0x89;
         assert!(Goose::decode(&wire).is_err(), "a stray entry");
         let mut goose = sample();
         goose.simulation = true;
         goose.nds_com = true;
-        let wire = goose.encode();
+        let wire = goose.encode().expect("encode");
         assert!(wire.windows(3).any(|w| w == [context(7, false), 1, 0xff]));
         assert_eq!(Goose::decode(&wire).expect("flags"), goose);
         assert_eq!(asn1::BOOLEAN, 0x01, "the tag a bare BOOLEAN would carry");
+        // Until 2026-12-09 a message over 65 535 bytes said 65 535.
+        let mut over = sample();
+        over.data = vec![vec![0; 65_536]];
+        assert!(over.encode().is_err(), "over its length");
     }
 }
