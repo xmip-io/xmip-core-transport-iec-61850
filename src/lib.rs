@@ -359,12 +359,9 @@ mod tests {
 
     #[test]
     fn iec_61850_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::{Applies, Given};
-        assert_eq!(Iec61850Transport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [
-            ("domain".to_string(), Given::Text("BAY1".to_string())),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
-        ];
+        use xcore::settings::{Applies, Given, given};
+        Iec61850Transport::SETTINGS.assert_sound();
+        let given = [given("domain", "BAY1"), given("timeout", "2s")];
         let built = Iec61850Transport::open("relay:102", Applies::Receive, &given).expect("built");
         assert_eq!(built.domain, "BAY1");
         assert_eq!(built.item, STREAM_ITEM);
