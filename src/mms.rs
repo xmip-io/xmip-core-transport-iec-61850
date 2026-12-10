@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 
 use asn1::{INTEGER, NULL, SEQUENCE, VISIBLE_STRING, context};
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// The MMS version this crate proposes and accepts.
 pub const VERSION: i64 = 1;
@@ -216,12 +216,10 @@ fn split_confirmed(contents: &[u8]) -> Result<(u32, u8, &[u8])> {
             "a confirmed PDU without its invoke identifier",
         ));
     }
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, which the message says"
-    )]
-    let invoke = u32::try_from(asn1::read_integer(invoke)?)
-        .map_err(|_| protocol_error("an invoke identifier outside thirty-two bits"))?;
+    let invoke: u32 = fitting(
+        asn1::read_integer(invoke)?,
+        "an invoke identifier outside thirty-two bits",
+    )?;
     let (service, body, rest) = asn1::ber::read(rest)?;
     if !rest.is_empty() {
         return Err(protocol_error("bytes after the service"));

@@ -10,7 +10,7 @@
 
 use asn1::context;
 use ethernet::{Frame, Mac};
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// The `EtherType` of every GOOSE frame.
 pub const ETHERTYPE: u16 = 0x88b8;
@@ -56,13 +56,10 @@ impl Goose {
             .iter()
             .flat_map(|entry| asn1::tlv(OCTET_STRING_DATA, entry))
             .collect();
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a TryFromIntError says only that the count did not fit, which the \
-                      message says"
-        )]
-        let entries = i64::try_from(self.data.len())
-            .map_err(|_| protocol_error("a data set of more entries than an INTEGER counts"))?;
+        let entries: i64 = fitting(
+            self.data.len(),
+            "a data set of more entries than an INTEGER counts",
+        )?;
         let fields = [
             asn1::tlv(context(0, false), self.gocb_ref.as_bytes()),
             asn1::tlv(
@@ -115,14 +112,11 @@ impl Goose {
         }
         let fields = asn1::ber::read_all(fields)?;
         let field = |n: u8| asn1::find(&fields, context(n, false));
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a TryFromIntError says only that the number did not fit, which the \
-                      message says"
-        )]
         let number = |n: u8| -> Result<u32> {
-            u32::try_from(asn1::read_integer(field(n)?)?)
-                .map_err(|_| protocol_error("a GOOSE number outside thirty-two bits"))
+            fitting(
+                asn1::read_integer(field(n)?)?,
+                "a GOOSE number outside thirty-two bits",
+            )
         };
         let string =
             |n: u8| -> Result<String> { Ok(String::from_utf8_lossy(field(n)?).into_owned()) };
