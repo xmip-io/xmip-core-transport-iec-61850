@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads MMS and GOOSE a Party sent: a length or offset that does not fit is \
+                  refused, never a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that are variables of an IEC 61850 server. One domain-specific
 //! variable — a domain and an item — is one Stream: reading it is an MMS
@@ -77,6 +86,7 @@ const SERVER_TSAP: [u8; 2] = [0x00, 0x01];
 
 /// One association with a server.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Client {
     connection: Connection,
     invoke: u32,
@@ -101,12 +111,13 @@ impl Client {
             connection,
             invoke: 0,
         };
-        match client.exchange(&Pdu::Initiate)? {
-            Pdu::InitiateOk => Ok(client),
+        client.exchange(&Pdu::Initiate, |answer| match answer {
+            Pdu::InitiateOk => Ok(()),
             other => Err(protocol_error(format!(
                 "the server answered initiate with {other:?}"
             ))),
-        }
+        })?;
+        Ok(client)
     }
 
     /// The bytes of `domain/item`.
@@ -120,13 +131,13 @@ impl Client {
             domain: domain.into(),
             item: item.into(),
         };
-        match self.confirmed(invoke, &request)? {
-            Pdu::ReadOk { data, .. } => Ok(data),
+        self.confirmed(invoke, &request, |answer| match answer {
+            Pdu::ReadOk { data, .. } => Ok(data.to_vec()),
             Pdu::ReadFailed { error, .. } => Err(refused(domain, item, error)),
             other => Err(protocol_error(format!(
                 "the server answered read with {other:?}"
             ))),
-        }
+        })
     }
 
     /// Write `bytes` to `domain/item`.
@@ -139,15 +150,15 @@ impl Client {
             invoke,
             domain: domain.into(),
             item: item.into(),
-            data: bytes.to_vec(),
+            data: bytes,
         };
-        match self.confirmed(invoke, &request)? {
+        self.confirmed(invoke, &request, |answer| match answer {
             Pdu::WriteOk { .. } => Ok(()),
             Pdu::WriteFailed { error, .. } => Err(refused(domain, item, error)),
             other => Err(protocol_error(format!(
                 "the server answered write with {other:?}"
             ))),
-        }
+        })
     }
 
     /// Conclude the association and disconnect.
@@ -155,12 +166,13 @@ impl Client {
     /// # Errors
     /// Where the server had already gone or did not answer conclude.
     pub fn conclude(mut self) -> Result<()> {
-        match self.exchange(&Pdu::Conclude)? {
-            Pdu::ConcludeOk => self.connection.disconnect(),
+        self.exchange(&Pdu::Conclude, |answer| match answer {
+            Pdu::ConcludeOk => Ok(()),
             other => Err(protocol_error(format!(
                 "the server answered conclude with {other:?}"
             ))),
-        }
+        })?;
+        self.connection.disconnect()
     }
 
     const fn next_invoke(&mut self) -> u32 {
@@ -168,21 +180,34 @@ impl Client {
         self.invoke
     }
 
-    fn confirmed(&mut self, invoke: u32, request: &Pdu) -> Result<Pdu> {
-        let answer = self.exchange(request)?;
-        if answer.invoke() != Some(invoke) {
-            return Err(protocol_error("an answer to another invoke"));
-        }
-        Ok(answer)
+    /// As [`Self::exchange`], refusing an answer to another invoke.
+    fn confirmed<T>(
+        &mut self,
+        invoke: u32,
+        request: &Pdu<'_>,
+        answered: impl FnOnce(Pdu<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.exchange(request, |answer| {
+            if answer.invoke() != Some(invoke) {
+                return Err(protocol_error("an answer to another invoke"));
+            }
+            answered(answer)
+        })
     }
 
-    fn exchange(&mut self, request: &Pdu) -> Result<Pdu> {
+    /// Send `request` and hand `answered` the PDU that answers it, lent
+    /// from the bytes it came in.
+    fn exchange<T>(
+        &mut self,
+        request: &Pdu<'_>,
+        answered: impl FnOnce(Pdu<'_>) -> Result<T>,
+    ) -> Result<T> {
         self.connection.send_data(&request.encode())?;
         let answer = self
             .connection
             .next_data()?
             .ok_or_else(|| protocol_error("the server closed before answering"))?;
-        Pdu::decode(&answer)
+        answered(Pdu::decode(&answer)?)
     }
 }
 
@@ -202,7 +227,7 @@ fn refused(domain: &str, item: &str, error: i64) -> transport::TransportError {
 }
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Iec61850Transport {
     bind: String,
     domain: String,
@@ -229,18 +254,18 @@ impl Iec61850Transport {
 
     /// Speak about `domain/item` instead.
     #[must_use]
-    pub fn about(mut self, domain: &str, item: &str) -> Self {
+    pub fn about(mut self, domain: impl Into<String>, item: impl Into<String>) -> Self {
         self.domain = domain.into();
         self.item = item.into();
         self
     }
 
-    /// Bind through the carrier and report the address actually assigned.
+    /// Bind as the carrier binds and report the address actually assigned.
     ///
     /// # Errors
     /// Where the address is taken, malformed, or not permitted.
     pub fn bind(&self) -> Result<(TcpListener, String)> {
-        cotp::CotpTransport::new(self.bind.clone()).bind()
+        transport::socket::bind_tcp(&self.bind)
     }
 
     /// Accept one client on an already-bound listener.
@@ -261,24 +286,20 @@ impl Iec61850Transport {
 
     /// `iec61850://host:102/<domain>/<item>` in full, or `host:port` for
     /// the configured variable.
-    fn resolve(&self, target: &str) -> Result<(String, String, String)> {
+    fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, &'a str, &'a str)> {
         let Some((authority, path)) =
             Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path()))
         else {
-            return Ok((target.to_string(), self.domain.clone(), self.item.clone()));
+            return Ok((target, &self.domain, &self.item));
         };
         if path.is_empty() {
-            return Ok((
-                authority.to_string(),
-                self.domain.clone(),
-                self.item.clone(),
-            ));
+            return Ok((authority, &self.domain, &self.item));
         }
         let (domain, item) = path
             .split_once('/')
             .filter(|(domain, item)| !domain.is_empty() && !item.is_empty())
             .ok_or_else(|| protocol_error(format!("{target:?} does not name <domain>/<item>")))?;
-        Ok((authority.to_string(), domain.to_string(), item.to_string()))
+        Ok((authority, domain, item))
     }
 }
 
@@ -331,9 +352,9 @@ impl Transport for Iec61850Transport {
         let bytes: &[u8] = &outgoing.gather()?;
         let (address, domain, item) = self.resolve(target)?;
         self.associations.exchange(
-            address.as_str(),
-            || self.connect(&address),
-            |client| client.write(&domain, &item, bytes),
+            address,
+            || self.connect(address),
+            |client| client.write(domain, item, bytes),
         )
     }
 }
@@ -354,8 +375,11 @@ impl Configured for Iec61850Transport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use transport::loopback::Loopback;
+    use transport::payload::edge_payloads;
 
     #[test]
     fn iec_61850_declares_its_settings_and_reads_through_them() {
@@ -376,7 +400,6 @@ mod tests {
             refused.message
         );
     }
-    use transport::payload::edge_payloads;
 
     #[test]
     fn a_loopback_round_writes_a_variable_on_an_association() {
@@ -387,8 +410,8 @@ mod tests {
         assert!(arrived.origin_uri.ends_with("/XMIP/Stream"));
         let long = vec![0x2a; 20_000];
         assert_eq!(loopback.round(&long).expect("segmented").bytes, long);
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(&long).is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(&long), None);
         assert_eq!(loopback.name(), "iec-61850");
         assert!(loopback.claims().is_none());
     }
@@ -443,8 +466,8 @@ mod tests {
         let near = Iec61850Transport::new(&address);
         assert_eq!(serving.join().expect("thread"), Some(vec![7, 7]));
         assert_eq!(near.resolve("plc:102").expect("bare").1, "XMIP");
-        assert!(near.resolve("iec61850://plc:102/only").is_err());
-        assert!(near.resolve("iec61850://plc:102//item").is_err());
+        assert_matches!(near.resolve("iec61850://plc:102/only"), Err(_));
+        assert_matches!(near.resolve("iec61850://plc:102//item"), Err(_));
     }
 
     #[test]

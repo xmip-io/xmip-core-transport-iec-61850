@@ -8,8 +8,10 @@
 //! `[11]` and `[12]` conclude. A variable is named by domain and item; the
 //! data is `Data`'s octet-string choice, `[9]`.
 
+use std::borrow::Cow;
+
 use asn1::{INTEGER, NULL, SEQUENCE, VISIBLE_STRING, context};
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// The MMS version this crate proposes and accepts.
 pub const VERSION: i64 = 1;
@@ -20,16 +22,17 @@ pub const MAX_PDU: i64 = 65_000;
 /// The data access error an IED answers for a variable it does not have.
 pub const OBJECT_NON_EXISTENT: i64 = 10;
 
-/// One PDU.
+/// One PDU, lending the names and the data from the bytes it was read from
+/// or from the caller that writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Pdu {
+pub enum Pdu<'a> {
     Initiate,
     InitiateOk,
     Write {
         invoke: u32,
-        domain: String,
-        item: String,
-        data: Vec<u8>,
+        domain: Cow<'a, str>,
+        item: Cow<'a, str>,
+        data: &'a [u8],
     },
     WriteOk {
         invoke: u32,
@@ -40,12 +43,12 @@ pub enum Pdu {
     },
     Read {
         invoke: u32,
-        domain: String,
-        item: String,
+        domain: Cow<'a, str>,
+        item: Cow<'a, str>,
     },
     ReadOk {
         invoke: u32,
-        data: Vec<u8>,
+        data: &'a [u8],
     },
     ReadFailed {
         invoke: u32,
@@ -65,7 +68,7 @@ const READ: u8 = context(4, true);
 const WRITE: u8 = context(5, true);
 const OCTET_STRING_DATA: u8 = context(9, false);
 
-impl Pdu {
+impl<'a> Pdu<'a> {
     /// The PDU as bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -121,7 +124,7 @@ impl Pdu {
     /// # Errors
     /// Not one of the PDUs this crate speaks, or one whose shape is not as
     /// the specification lays it out.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self> {
         let (tag, contents, rest) = asn1::ber::read(bytes)?;
         if !rest.is_empty() {
             return Err(protocol_error("bytes after the PDU"));
@@ -213,8 +216,10 @@ fn split_confirmed(contents: &[u8]) -> Result<(u32, u8, &[u8])> {
             "a confirmed PDU without its invoke identifier",
         ));
     }
-    let invoke = u32::try_from(asn1::read_integer(invoke)?)
-        .map_err(|_| protocol_error("an invoke identifier outside thirty-two bits"))?;
+    let invoke: u32 = fitting(
+        asn1::read_integer(invoke)?,
+        "an invoke identifier outside thirty-two bits",
+    )?;
     let (service, body, rest) = asn1::ber::read(rest)?;
     if !rest.is_empty() {
         return Err(protocol_error("bytes after the service"));
@@ -223,18 +228,17 @@ fn split_confirmed(contents: &[u8]) -> Result<(u32, u8, &[u8])> {
 }
 
 /// The domain and item of a `listOfVariable [0]`.
-fn read_name(list: &[u8]) -> Result<(String, String)> {
+fn read_name(list: &[u8]) -> Result<(Cow<'_, str>, Cow<'_, str>)> {
     let (_, sequence, _) = asn1::ber::read(list)?;
     let (_, object_name, _) = asn1::ber::read(sequence)?;
     let (tag, domain_specific, _) = asn1::ber::read(object_name)?;
     if tag != context(1, true) {
         return Err(protocol_error("a name that is not domain-specific"));
     }
-    let parts = asn1::ber::read_all(domain_specific)?;
-    match parts.as_slice() {
+    match *asn1::ber::read_all(domain_specific)? {
         [(VISIBLE_STRING, domain), (VISIBLE_STRING, item)] => Ok((
-            String::from_utf8_lossy(domain).into_owned(),
-            String::from_utf8_lossy(item).into_owned(),
+            String::from_utf8_lossy(domain),
+            String::from_utf8_lossy(item),
         )),
         _ => Err(protocol_error(
             "a domain-specific name without its two identifiers",
@@ -242,15 +246,15 @@ fn read_name(list: &[u8]) -> Result<(String, String)> {
     }
 }
 
-fn read_octet_string(list: &[u8]) -> Result<Vec<u8>> {
+fn read_octet_string(list: &[u8]) -> Result<&[u8]> {
     let (tag, data, _) = asn1::ber::read(list)?;
     if tag != OCTET_STRING_DATA {
         return Err(protocol_error("data that is not an octet string"));
     }
-    Ok(data.to_vec())
+    Ok(data)
 }
 
-fn decode_write(invoke: u32, body: &[u8]) -> Result<Pdu> {
+fn decode_write(invoke: u32, body: &[u8]) -> Result<Pdu<'_>> {
     let (_, list_of_variable, rest) = asn1::ber::read(body)?;
     let (_, list_of_data, _) = asn1::ber::read(rest)?;
     let (domain, item) = read_name(list_of_variable)?;
@@ -262,7 +266,7 @@ fn decode_write(invoke: u32, body: &[u8]) -> Result<Pdu> {
     })
 }
 
-fn decode_read(invoke: u32, body: &[u8]) -> Result<Pdu> {
+fn decode_read(invoke: u32, body: &[u8]) -> Result<Pdu<'_>> {
     let elements = asn1::ber::read_all(body)?;
     let specification = asn1::find(&elements, context(1, true))?;
     let (_, list_of_variable, _) = asn1::ber::read(specification)?;
@@ -274,7 +278,7 @@ fn decode_read(invoke: u32, body: &[u8]) -> Result<Pdu> {
     })
 }
 
-fn decode_write_result(invoke: u32, body: &[u8]) -> Result<Pdu> {
+fn decode_write_result(invoke: u32, body: &[u8]) -> Result<Pdu<'static>> {
     let (tag, contents, _) = asn1::ber::read(body)?;
     match tag {
         t if t == context(1, false) || t == NULL => Ok(Pdu::WriteOk { invoke }),
@@ -288,13 +292,13 @@ fn decode_write_result(invoke: u32, body: &[u8]) -> Result<Pdu> {
     }
 }
 
-fn decode_read_result(invoke: u32, body: &[u8]) -> Result<Pdu> {
+fn decode_read_result(invoke: u32, body: &[u8]) -> Result<Pdu<'_>> {
     let (_, results, _) = asn1::ber::read(body)?;
     let (tag, contents, _) = asn1::ber::read(results)?;
     match tag {
         OCTET_STRING_DATA => Ok(Pdu::ReadOk {
             invoke,
-            data: contents.to_vec(),
+            data: contents,
         }),
         t if t == context(0, false) => Ok(Pdu::ReadFailed {
             invoke,
@@ -308,6 +312,8 @@ fn decode_read_result(invoke: u32, body: &[u8]) -> Result<Pdu> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -319,7 +325,7 @@ mod tests {
                 invoke: 7,
                 domain: "XMIP".into(),
                 item: "Stream".into(),
-                data: vec![1, 2, 3],
+                data: &[1, 2, 3],
             },
             Pdu::WriteOk { invoke: 7 },
             Pdu::WriteFailed {
@@ -333,7 +339,7 @@ mod tests {
             },
             Pdu::ReadOk {
                 invoke: 9,
-                data: vec![0; 300],
+                data: &[0; 300],
             },
             Pdu::ReadFailed {
                 invoke: 10,
@@ -347,7 +353,7 @@ mod tests {
         }
         assert_eq!(Pdu::Conclude.encode(), [0x8b, 0x00]);
         assert_eq!(Pdu::WriteOk { invoke: 1 }.invoke(), Some(1));
-        assert!(Pdu::Initiate.invoke().is_none());
+        assert_matches!(Pdu::Initiate.invoke(), None);
     }
 
     #[test]
@@ -356,7 +362,7 @@ mod tests {
             invoke: 1,
             domain: "D".into(),
             item: "I".into(),
-            data: b"x".to_vec(),
+            data: b"x",
         }
         .encode();
         assert_eq!(write[0], 0xa0, "confirmed-RequestPDU");
@@ -374,16 +380,18 @@ mod tests {
 
     #[test]
     fn what_is_not_mms_this_transport_speaks_is_refused() {
-        assert!(Pdu::decode(&[]).is_err(), "empty");
-        assert!(Pdu::decode(&[0xa2, 0x00]).is_err(), "unconfirmed-PDU");
-        assert!(Pdu::decode(&[0x8b, 0x00, 0x00]).is_err(), "bytes after");
-        assert!(Pdu::decode(&[0xa0, 0x02, 0x05, 0x00]).is_err(), "no invoke");
-        assert!(
-            Pdu::decode(&[0xa0, 0x05, 0x02, 0x01, 0x01, 0xa6, 0x00]).is_err(),
+        assert_matches!(Pdu::decode(&[]), Err(_), "empty");
+        assert_matches!(Pdu::decode(&[0xa2, 0x00]), Err(_), "unconfirmed-PDU");
+        assert_matches!(Pdu::decode(&[0x8b, 0x00, 0x00]), Err(_), "bytes after");
+        assert_matches!(Pdu::decode(&[0xa0, 0x02, 0x05, 0x00]), Err(_), "no invoke");
+        assert_matches!(
+            Pdu::decode(&[0xa0, 0x05, 0x02, 0x01, 0x01, 0xa6, 0x00]),
+            Err(_),
             "service 6"
         );
-        assert!(
-            Pdu::decode(&[0xa0, 0x03, 0x02, 0x01, 0x01]).is_err(),
+        assert_matches!(
+            Pdu::decode(&[0xa0, 0x03, 0x02, 0x01, 0x01]),
+            Err(_),
             "no service"
         );
         let vmd = Pdu::Read {
@@ -393,9 +401,10 @@ mod tests {
         };
         let mut bytes = vmd.encode();
         bytes[15] = 0xa0;
-        assert!(Pdu::decode(&bytes).is_err(), "a vmd-specific name");
-        assert!(
-            Pdu::decode(&[0xa1, 0x05, 0x02, 0x01, 0x01, 0xa5, 0x00]).is_err(),
+        assert_matches!(Pdu::decode(&bytes), Err(_), "a vmd-specific name");
+        assert_matches!(
+            Pdu::decode(&[0xa1, 0x05, 0x02, 0x01, 0x01, 0xa5, 0x00]),
+            Err(_),
             "empty write result"
         );
     }
