@@ -346,6 +346,10 @@ impl Transport for Iec61850Transport {
         transport::Sending::Gathered("one MMS write carries the whole value")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one MMS read answers the whole value")
+    }
+
     /// One write of `bytes` to the variable `target` names, on the
     /// association kept for its server and initiated on the first send.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
